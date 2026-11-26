@@ -419,3 +419,20 @@ async def check_model_access(
         if user.role != 'admin':
             log.warning('Model access denied: user_id=%r reason=model_unregistered', user.id)
             raise HTTPException(status_code=403, detail='Model not found')
+
+
+async def check_provider_model_access(user: UserModel, model_info, bypass_filter: bool = False) -> None:
+    """Provider-specific endpoints must not reuse permissions for a Pipe."""
+    from fastapi import HTTPException
+    from open_webui.models.models import BOOTSTRAP_PIPE_TARGET, Models
+
+    await check_model_access(user, model_info, bypass_filter)
+    seen = set()
+    while model_info and model_info.id not in seen:
+        target = model_info.base_model_id or model_info.id
+        if getattr(model_info.meta, BOOTSTRAP_PIPE_TARGET, None) == target:
+            raise HTTPException(404, 'Model is only available through Pipe chat')
+        seen.add(model_info.id)
+        model_info = await Models.get_model_by_id(model_info.base_model_id) if model_info.base_model_id else None
+    if await Models.has_bootstrap_pipe_presets(seen):
+        raise HTTPException(404, 'Model is only available through Pipe chat')

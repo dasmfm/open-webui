@@ -26,6 +26,7 @@ from fastapi.openapi.docs import get_swagger_ui_html
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+from redis.exceptions import RedisError
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.datastructures import Headers
@@ -147,7 +148,7 @@ from open_webui.models.chats import ChatForm, Chats
 from open_webui.models.config import Config
 from open_webui.models.functions import Functions
 from open_webui.models.messages import Messages
-from open_webui.models.models import Models, normalize_model_tags
+from open_webui.models.models import BOOTSTRAP_PIPE_TARGET, Models, normalize_model_tags
 from open_webui.models.groups import Groups, resolve_group_default_models
 from open_webui.models.users import Users
 from open_webui.routers import (
@@ -266,6 +267,7 @@ from open_webui.utils.middleware import (
 from open_webui.utils.misc import get_response_error_detail, merge_model_params
 from open_webui.utils.model_ids import strip_provider_model_prefix
 from open_webui.utils.models import (
+    BASE_MODELS_CACHE_KEY,
     check_model_access,
     get_all_base_models,
     get_all_models,
@@ -285,7 +287,7 @@ from open_webui.utils.oauth import (
     recover_oauth_client_metadata,
     resolve_oauth_client_info,
 )
-from open_webui.utils.plugin import install_tool_and_function_dependencies
+from open_webui.utils.plugin import install_tool_and_function_dependencies, reconcile_bootstrap_pipes
 from open_webui.utils.recurrence import RecurrenceEvaluationTimeout
 from open_webui.utils.redis import get_redis_client
 from open_webui.utils.session_pool import cleanup_response, get_client_timeout, get_session, stream_wrapper
@@ -433,6 +435,15 @@ async def lifespan(app: FastAPI):
     await install_tool_and_function_dependencies()
 
     app.state.redis = get_redis_client(async_mode=True)
+    pipes_configured = await reconcile_bootstrap_pipes(request, prefer_database=Config.PERSISTENT_ENABLED)
+    # Retry invalidation on each configured startup in case a previous run committed
+    # the Pipes but was interrupted or could not reach Redis.
+    if pipes_configured and app.state.redis is not None and await Config.get('models.base_models_cache'):
+        try:
+            await app.state.redis.delete(BASE_MODELS_CACHE_KEY)
+        except RedisError as error:
+            log.warning('Could not invalidate the base model cache after Pipe import: %s', type(error).__name__)
+
     from open_webui.socket.apps import connections as app_connections
 
     await app_connections.start(app.state.redis)
@@ -1181,9 +1192,14 @@ async def chat_completion(
         model = agent_model or tether_model or request.app.state.MODELS[model_id]
         if tether_model is None:
             model_info = await Models.get_model_by_id(model_id)
+            pipe_target = getattr(model_info.meta, BOOTSTRAP_PIPE_TARGET, None) if model_info else None
             missing_base_model = bool(
                 model_info and model_info.base_model_id and model_info.base_model_id not in request.app.state.MODELS
             )
+
+            if pipe_target and pipe_target == (model_info.base_model_id or model_id):
+                if missing_base_model or not model.get('pipe'):
+                    raise HTTPException(404, 'Pipe model is unavailable')
 
             if missing_base_model and ENABLE_CUSTOM_MODEL_FALLBACK:
                 fallback_model_id = next(

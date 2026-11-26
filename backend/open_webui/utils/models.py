@@ -12,7 +12,7 @@ from open_webui.models.access_grants import AccessGrants
 from open_webui.models.config import Config
 from open_webui.models.functions import Functions
 from open_webui.models.groups import Groups
-from open_webui.models.models import Models
+from open_webui.models.models import BOOTSTRAP_PIPE_TARGET, Models
 from open_webui.models.users import UserModel
 from open_webui.routers import ollama, openai
 from open_webui.socket.utils import RedisDict
@@ -78,11 +78,11 @@ async def fetch_openai_models(request: Request, user: UserModel = None):
     return openai_response['data']
 
 
-async def get_all_base_models(request: Request, user: UserModel = None):
+async def get_all_base_models(request: Request, user: UserModel = None, *, include_functions: bool = True):
     config = await Config.get_many('openai.enable', 'ollama.enable')
     openai_task = fetch_openai_models(request, user) if config.get('openai.enable') else asyncio.sleep(0, result=[])
     ollama_task = fetch_ollama_models(request, user) if config.get('ollama.enable') else asyncio.sleep(0, result=[])
-    function_task = get_function_models(request)
+    function_task = get_function_models(request) if include_functions else asyncio.sleep(0, result=[])
 
     openai_models, ollama_models, function_models = await asyncio.gather(openai_task, ollama_task, function_task)
 
@@ -162,9 +162,19 @@ async def get_all_models(request, refresh: bool = False, user: UserModel = None)
 
     # If there are no models, return an empty list
     if len(models) == 0:
+        store_model_registry(request, {})
         return []
 
-    config['router.models'] = await heal_router_models(models, config)
+    custom_models = await Models.get_all_models()
+    # Keep deployment-managed IDs bound to Pipes even when a provider later
+    # advertises the same ID or the Pipe is disabled.
+    pipe_targets = {
+        model.id: model.base_model_id or model.id
+        for model in custom_models
+        if getattr(model.meta, BOOTSTRAP_PIPE_TARGET, None) == (model.base_model_id or model.id)
+    }
+    reserved_ids = set(pipe_targets) | set(pipe_targets.values())
+    config['router.models'] = await heal_router_models(models, config, reserved_ids=reserved_ids)
 
     # Add router models
     models = models + [
@@ -198,7 +208,16 @@ async def get_all_models(request, refresh: bool = False, user: UserModel = None)
         global_filter_ids = set()
         enabled_filter_ids = set()
 
-    custom_models = await Models.get_all_models()
+    if reserved_ids:
+        models = [
+            model
+            for model in models
+            if model.get('pipe')
+            or (
+                model['id'] not in reserved_ids
+                and not (model.get('owned_by') == 'ollama' and model['id'].split(':')[0] in reserved_ids)
+            )
+        ]
 
     # Single O(1) lookup: Ollama base names first, then exact IDs (exact wins).
     base_model_lookup = {}
@@ -256,6 +275,8 @@ async def get_all_models(request, refresh: bool = False, user: UserModel = None)
             base_model = base_model_lookup.get(custom_model.base_model_id)
             if base_model is None:
                 base_model = base_model_lookup.get(custom_model.base_model_id.split(':')[0])
+            if custom_model.id in pipe_targets and not (base_model and base_model.get('pipe')):
+                continue
             if base_model:
                 owned_by = base_model.get('owned_by', 'unknown')
                 if 'pipe' in base_model:
@@ -487,6 +508,12 @@ async def get_all_models(request, refresh: bool = False, user: UserModel = None)
             model['ollama'] = model['ollama'].copy()
             model['ollama'].pop('expires_at', None)
         models_dict[model['id']] = model
+    store_model_registry(request, models_dict)
+
+    return models
+
+
+def store_model_registry(request: Request, models_dict: dict) -> None:
     if isinstance(request.app.state.MODELS, RedisDict):
         try:
             request.app.state.MODELS.set(models_dict)
@@ -495,8 +522,6 @@ async def get_all_models(request, refresh: bool = False, user: UserModel = None)
             request.app.state.MODELS = models_dict
     else:
         request.app.state.MODELS = models_dict
-
-    return models
 
 
 async def add_tether_model(request: Request, user, model_id, models=None):

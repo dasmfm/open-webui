@@ -156,9 +156,10 @@ async def get_or_create_model(router_model: dict, owner_id: str, is_active: bool
     )
 
 
-async def heal_router_models(models: list[dict], config: dict) -> list[dict]:
+async def heal_router_models(models: list[dict], config: dict, *, reserved_ids: set[str] | None = None) -> list[dict]:
     """Turn legacy settings into today's shape once: arena models, and access stored in router settings."""
     router_models = config.get('router.models') or []
+    reserved_ids = reserved_ids or set()
     if not any(key in config for key in LEGACY_CONFIG_KEYS) and not any(
         'access_grants' in (model.get('meta') or {}) for model in router_models
     ):
@@ -171,9 +172,14 @@ async def heal_router_models(models: list[dict], config: dict) -> list[dict]:
         # Disabled arenas come over too, switched off on their model row.
         enabled = bool(legacy.get('evaluation.arena.enable'))
         migrated = to_router_models(legacy.get('evaluation.arena.models') or [], models, router_models)
+        migrated = [model for model in migrated if model['id'] not in reserved_ids]
         router_models = router_models + migrated
 
-        pending = [model for model in router_models if 'access_grants' in (model.get('meta') or {})]
+        pending = [
+            model
+            for model in router_models
+            if model['id'] not in reserved_ids and 'access_grants' in (model.get('meta') or {})
+        ]
         if pending or (migrated and not enabled):
             owner = await Users.get_super_admin_user()
             if not owner:

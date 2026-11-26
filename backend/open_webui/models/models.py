@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import re
 import time
+from contextlib import nullcontext
 from copy import deepcopy
 from typing import Annotated, Any, Literal
 
@@ -17,7 +18,16 @@ from open_webui.models.users import User, UserModel, UserResponse, Users
 from open_webui.utils.chat_variables import is_nested_too_deep
 from open_webui.utils.misc import json_text_variants
 from open_webui.utils.validate import validate_image_url
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationInfo, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    PrivateAttr,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 from sqlalchemy import BigInteger, Boolean, Column, String, Text, cast, delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -249,6 +259,9 @@ class ModelAccessListResponse(BaseModel):
     total: int
 
 
+BOOTSTRAP_PIPE_TARGET = 'bootstrap_pipe_target'
+
+
 class ModelForm(BaseModel):
     commit_message: str | None = None
 
@@ -261,6 +274,7 @@ class ModelForm(BaseModel):
     params: ModelParams
     access_grants: list[dict] | None = None
     is_active: bool = True
+    _bootstrap_pipe_target: str | None = PrivateAttr(default=None)
 
     @field_validator('id', 'base_model_id')
     @classmethod
@@ -271,6 +285,13 @@ class ModelForm(BaseModel):
 
 
 class ModelsTable:
+    async def has_bootstrap_pipe_presets(self, base_ids: set[str]) -> bool:
+        if not base_ids:
+            return False
+        async with get_async_db_context() as db:
+            aliases = await db.execute(select(Model.base_model_id, Model.meta).where(Model.base_model_id.in_(base_ids)))
+            return any((meta or {}).get(BOOTSTRAP_PIPE_TARGET) == base_id for base_id, meta in aliases)
+
     async def _get_access_grants(self, model_id: str, db: AsyncSession | None = None) -> list[AccessGrantModel]:
         return await AccessGrants.get_grants_by_resource('model', model_id, db=db)
 
@@ -289,6 +310,12 @@ class ModelsTable:
     async def _write_model(self, session, form, user_id, current=None, production_version_id=None):
         """Write configuration, history, and grants in the caller's transaction."""
         data = form.model_dump(exclude={'access_grants', 'commit_message'})
+        data['meta'].pop(BOOTSTRAP_PIPE_TARGET, None)
+        target = form._bootstrap_pipe_target
+        if target is None and current is not None and current.base_model_id == form.base_model_id:
+            target = (current.meta or {}).get(BOOTSTRAP_PIPE_TARGET)
+        if target:
+            data['meta'][BOOTSTRAP_PIPE_TARGET] = target
         if is_nested_too_deep(data['meta']) or is_nested_too_deep(data['params']):
             raise HTTPException(400, 'Model meta and params are nested too deeply')
         data['meta'].pop('chat_variables_schema', None)
@@ -354,15 +381,19 @@ class ModelsTable:
         return await self._to_model_model(model, [AccessGrantModel.model_validate(g) for g in grants])
 
     async def insert_new_model(
-        self, form_data: ModelForm, user_id: str, db: AsyncSession | None = None
+        self, form_data: ModelForm, user_id: str, db: AsyncSession | None = None, *, commit: bool = True
     ) -> ModelModel | None:
-        async with get_async_db_context(db) as session:
+        async with get_async_db_context(db) if commit else nullcontext(db) as session:
             try:
                 model = await self._write_model(session, form_data, user_id)
-                await session.commit()
+                if commit:
+                    await session.commit()
+                else:
+                    await session.flush()
                 return await self._written_model(session, model)
             except Exception:
-                await session.rollback()
+                if commit:
+                    await session.rollback()
                 raise
 
     async def get_all_models(self, db: AsyncSession | None = None) -> list[ModelModel]:
@@ -706,17 +737,31 @@ class ModelsTable:
         db: AsyncSession | None = None,
         user_id: str | None = None,
         production_version_id: str | None = None,
+        *,
+        replace_access_grants: bool = False,
+        commit: bool = True,
+        expected: ModelModel | None = None,
     ) -> ModelModel | None:
-        async with get_async_db_context(db) as session:
+        async with get_async_db_context(db) if commit else nullcontext(db) as session:
             try:
                 current = await session.get(Model, id, populate_existing=True)
                 if current is None:
                     return None
+                if expected is not None and (
+                    current.user_id != expected.user_id or current.version_id != expected.version_id
+                ):
+                    raise HTTPException(409, {'code': 'version_conflict'})
                 await self._write_model(session, model, user_id or current.user_id, current, production_version_id)
-                await session.commit()
+                if replace_access_grants:
+                    await AccessGrants.replace_access_grants(session, 'model', id, model.access_grants)
+                if commit:
+                    await session.commit()
+                else:
+                    await session.flush()
                 return await self._written_model(session, current)
             except Exception:
-                await session.rollback()
+                if commit:
+                    await session.rollback()
                 raise
 
     async def update_model_updated_at_by_id(self, id: str, db: AsyncSession | None = None) -> ModelModel | None:

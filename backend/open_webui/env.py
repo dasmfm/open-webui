@@ -1184,6 +1184,8 @@ ENABLE_PLUGINS = os.getenv('ENABLE_PLUGINS', 'True').lower() == 'true'
 # Deployment controls: the master switch always overrides all feature switches.
 ENABLE_TOOLS = ENABLE_PLUGINS and os.getenv('ENABLE_TOOLS', 'True').lower() == 'true'
 ENABLE_FUNCTIONS = ENABLE_PLUGINS and os.getenv('ENABLE_FUNCTIONS', 'True').lower() == 'true'
+WEBUI_BOOTSTRAP_PIPES = os.getenv('WEBUI_BOOTSTRAP_PIPES', '')
+WEBUI_BOOTSTRAP_PIPES_FILE = os.getenv('WEBUI_BOOTSTRAP_PIPES_FILE', '')
 ENABLE_TOOL_SERVERS = ENABLE_PLUGINS and os.getenv('ENABLE_TOOL_SERVERS', 'True').lower() == 'true'
 
 ENABLE_PIP_INSTALL_FRONTMATTER_REQUIREMENTS = (

@@ -15,12 +15,14 @@ from fastapi import (
     status,
 )
 from pydantic import BaseModel
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.responses import Response, StreamingResponse
 
 from open_webui.config import BYPASS_ADMIN_ACCESS_CONTROL
 from open_webui.constants import ERROR_MESSAGES
-from open_webui.env import BYPASS_MODEL_ACCESS_CONTROL, ENABLE_FUNCTIONS, GLOBAL_LOG_LEVEL
-from open_webui.models.functions import Functions
+from open_webui.env import BYPASS_MODEL_ACCESS_CONTROL, ENABLE_FUNCTIONS, GLOBAL_LOG_LEVEL, SAFE_MODE
+from open_webui.models.functions import Function, Functions
 from open_webui.models.models import Models
 from open_webui.models.users import UserModel
 from open_webui.socket.main import (
@@ -45,6 +47,7 @@ from open_webui.utils.plugin import (
     get_function_module_from_cache,
     load_function_module_by_id,
 )
+from open_webui.utils.valves import decrypt_valves
 
 logging.basicConfig(stream=sys.stdout, level=GLOBAL_LOG_LEVEL)
 log = logging.getLogger(__name__)
@@ -69,16 +72,32 @@ async def get_function_module_by_id(request: Request, pipe_id: str):
     return function_module
 
 
-async def get_function_models(request):
+async def load_catalog_pipe(request: Request, pipe: Function, db: AsyncSession | None):
+    if db is None:
+        return await get_function_module_by_id(request, pipe.id)
+
+    # Bootstrap validates its uncommitted catalog without publishing modules to
+    # the runtime cache. A failed startup transaction must not leave cached code.
+    module, _, _, _ = await load_function_module_by_id(pipe.id, content=pipe.content)
+    if hasattr(module, 'valves') and hasattr(module, 'Valves'):
+        valves = decrypt_valves(pipe.valves)
+        module.valves = module.Valves(**{key: value for key, value in valves.items() if value is not None})
+    return module
+
+
+async def get_function_models(request, *, db: AsyncSession | None = None):
     if not ENABLE_FUNCTIONS:
         return []
 
-    pipes = await Functions.get_functions_by_type('pipe', active_only=True)
+    if db is None:
+        pipes = await Functions.get_functions_by_type('pipe', active_only=True)
+    else:
+        pipes = (await db.scalars(select(Function).filter_by(type='pipe', is_active=True))).all()
     pipe_models = []
 
     for pipe in pipes:
         try:
-            function_module = await get_function_module_by_id(request, pipe.id)
+            function_module = await load_catalog_pipe(request, pipe, db)
 
             has_user_valves = False
             if hasattr(function_module, 'UserValves'):
@@ -98,6 +117,8 @@ async def get_function_models(request):
                     else:
                         sub_pipes = function_module.pipes
                 except Exception as e:
+                    if db is not None:
+                        raise
                     log.exception(e)
                     sub_pipes = []
 
@@ -145,13 +166,19 @@ async def get_function_models(request):
                     }
                 )
         except Exception as e:
-            log.exception(e)
+            if db is None:
+                log.exception(e)
+            else:
+                log.warning('Could not discover models for Pipe %s during bootstrap: %s', pipe.id, type(e).__name__)
             continue
 
     return pipe_models
 
 
 async def generate_function_chat_completion(request, form_data, user, models: dict | None = None):
+    if SAFE_MODE or not ENABLE_FUNCTIONS:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail='Pipe Functions are disabled')
+
     if models is None:
         models = {}
 
@@ -278,6 +305,18 @@ async def generate_function_chat_completion(request, form_data, user, models: di
                 form_data = await apply_system_prompt_to_body(system, form_data, metadata, user)
 
     pipe_id = get_pipe_id(form_data)
+    function = await Functions.get_function_by_id(pipe_id)
+    if (
+        function is None
+        or not function.is_active
+        or function.type != 'pipe'
+        or (model_info and not model_info.is_active)
+    ):
+        raise HTTPException(404, 'Pipe model is unavailable')
+    if model_info and model_info.base_model_id:
+        base = await Models.get_model_by_id(model_info.base_model_id)
+        if base is not None and not base.is_active:
+            raise HTTPException(404, 'Pipe model is unavailable')
     function_module = await get_function_module_by_id(request, pipe_id)
 
     pipe = function_module.pipe

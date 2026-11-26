@@ -1,0 +1,123 @@
+---
+title: "Configure Pipe-backed models at startup"
+---
+
+# Configure Pipe-backed models at startup
+
+Use a startup manifest to install [Pipe Functions](https://docs.openwebui.com/features/extensibility/plugin/functions/pipe)
+and register their chat models without configuring them in the admin UI.
+This feature is available in this fork. See the [environment variable reference](../../../../reference/env-configuration.mdx)
+for the supported inputs and their precedence.
+
+:::danger Trusted code only
+Pipe Functions execute Python on the Open WebUI server. Only import code you trust.
+:::
+
+## Quick start
+
+Save this example as `pipes/support.py`. It echoes the model's system prompt so you can verify the configuration without an LLM:
+
+```python title="pipes/support.py"
+class Pipe:
+    async def pipe(self, body: dict) -> str:
+        return next(
+            (message["content"] for message in body["messages"] if message["role"] == "system"),
+            "No system prompt configured.",
+        )
+```
+
+Save the manifest next to it:
+
+```json title="pipes/pipes.json"
+[
+  {
+    "id": "support",
+    "name": "Support",
+    "content_file": "support.py",
+    "models": [
+      {
+        "id": "support",
+        "name": "Support Assistant",
+        "params": {"system": "Answer in plain language."},
+        "access_grants": [
+          {"principal_type": "user", "principal_id": "*", "permission": "read"}
+        ]
+      }
+    ]
+  }
+]
+```
+
+Add these settings to the Compose service that runs the image built from this fork:
+
+```yaml
+environment:
+  WEBUI_BOOTSTRAP_PIPES_FILE: /run/open-webui/pipes/pipes.json
+  ENABLE_PERSISTENT_CONFIG: "false"
+  DEFAULT_MODELS: support
+volumes:
+  - ./pipes:/run/open-webui/pipes:ro
+  - open-webui-data:/app/backend/data
+```
+
+Add this to the service alongside its authentication settings and declare the
+`open-webui-data` named volume. Keep passwords and provider credentials out of
+the Compose file and version control.
+
+Start Open WebUI, sign in as a user with access, and send a message to **Support
+Assistant**. The example Pipe should reply `Answer in plain language.`
+
+## Configure models and access
+
+A model with the same ID as the Pipe registers it directly. A different ID
+creates a preset. A manifold's exposed ID can be selected via `base_model_id`
+(for a preset) or used as the registered model's ID and `base_model_id` (for a
+direct registration). IDs must not collide with other models or providers.
+
+`params` and `meta` use standard Open WebUI model fields. This includes system
+prompts, generation parameters, descriptions, capabilities and references to
+existing tools, filters, actions or knowledge. The Pipe must honor the messages
+and parameters it receives. `is_active` defaults to `true`; it is not the
+default selection in the chat UI.
+
+- Set `DEFAULT_MODELS=support` to preselect the model, and optionally
+  `DEFAULT_PINNED_MODELS=support` to pin it. These settings do not grant access.
+- Omitted access grants make a new model owner-only and leave existing grants
+  unchanged. An explicit empty array clears grants. The wildcard above grants
+  read access to signed-in users; use user or group IDs for a restricted
+  deployment. A preset and its base also need to grant access to the audience.
+  A base can be hidden in the UI with `meta.hidden`; this is not an access rule.
+- New model records need an administrator. On an empty DB, provide
+  `WEBUI_ADMIN_EMAIL` and `WEBUI_ADMIN_PASSWORD` through deployment secrets.
+  Configure how regular users sign in separately (for example OIDC with
+  `OAUTH_CLIENT_ID`, `OAUTH_CLIENT_SECRET`, `OPENID_PROVIDER_URL` and
+  `ENABLE_OAUTH_SIGNUP=true`). For a trusted, restricted identity provider,
+  set `DEFAULT_USER_ROLE=user` or map IdP roles to `user`; a `pending` account
+  cannot chat.
+- A managed preset needs an active workspace registration for its base. If
+  that Pipe becomes unavailable, the managed model does not fall back to an
+  unrelated provider.
+
+## Configure the deployment
+
+Configure `WEBUI_URL`, `CORS_ALLOW_ORIGIN`, `WEBUI_SECRET_KEY` and persistent
+storage for the deployment. If the Pipe makes its own provider calls, configure
+those credentials for the Pipe and disable unused provider integrations
+(`ENABLE_OPENAI_API=false`, `ENABLE_OLLAMA_API=false`). By default titles, tags,
+and follow-ups can send extra requests to the chat model. Use
+`TASK_MODEL_EXTERNAL` to select a different task model for a Pipe without a
+local connection (`TASK_MODEL` is for local connections), or disable unused
+tasks with `ENABLE_TITLE_GENERATION`, `ENABLE_TAGS_GENERATION`, and
+`ENABLE_FOLLOW_UP_GENERATION`. The manifest references
+existing workspace resources; it does not create users, groups, knowledge
+collections or tools.
+
+## Deployment checklist
+
+| Layer | Configuration |
+| --- | --- |
+| Authentication | Local admin bootstrap or an existing DB with an admin; regular users via your IdP or ordinary user provisioning. Configure signup and role mapping explicitly. |
+| Model selection | `DEFAULT_MODELS`, `DEFAULT_PINNED_MODELS` and optionally `MODEL_ORDER_LIST`. A user's saved selection or a group default can take precedence over instance defaults. |
+| Chat behavior | Per-model `params` and `meta`; `DEFAULT_MODEL_PARAMS` for shared generation defaults. Set `USER_PERMISSIONS_CHAT_SYSTEM_PROMPT` and `USER_PERMISSIONS_CHAT_PARAMS` according to whether users should be allowed to set chat-level overrides. A system prompt is not an authorization boundary. |
+| Providers and tools | Enable only the configured services. Existing settings include `OPENAI_API_BASE_URLS`, `OPENAI_API_KEYS`, `OLLAMA_BASE_URLS` and `TOOL_SERVER_CONNECTIONS`. Configure selected provider integrations or Pipe-owned connections, not necessarily both. |
+| Persistence | Keep the data volume, even with `ENABLE_PERSISTENT_CONFIG=false`. The flag makes environment defaults authoritative for configuration; it does not make chats, accounts, or workspace objects stateless. |

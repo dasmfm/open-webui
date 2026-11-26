@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import time
+from contextlib import nullcontext
 
 # local imports
 from fastapi import HTTPException
@@ -14,6 +15,7 @@ from open_webui.utils.valves import decrypt_valves, encrypt_valves, validate_val
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import BigInteger, Boolean, Column, Index, String, Text, delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import flag_modified
 
 log = logging.getLogger(__name__)
 
@@ -146,6 +148,9 @@ class FunctionsTable:
             updated['meta'] = {**(resource.meta or {}), **updated.get('meta', {})}
         for key, value in updated.items():
             setattr(resource, key, value)
+        if 'valves' in updated:
+            # Python equality conflates JSON types such as true and 1.
+            flag_modified(resource, 'valves')
         after = function_snapshot(resource)
         if version_id:
             resource.version_id = version_id
@@ -157,15 +162,18 @@ class FunctionsTable:
             resource.version_id = entry.id
         resource.updated_at = int(time.time())
 
-    async def insert_new_function(self, user_id, type, form_data, db=None, module=None):
-        async with get_async_db_context(db) as session:
+    async def insert_new_function(
+        self, user_id, type, form_data, db=None, module=None, *, is_active=False, valves=None, commit=True
+    ):
+        async with get_async_db_context(db) if commit else nullcontext(db) as session:
             try:
                 function = Function(
                     **form_data.model_dump(exclude={'commit_message'}),
                     user_id=user_id,
                     type=type,
-                    is_active=False,
+                    is_active=is_active,
                     is_global=False,
+                    valves=encrypt_valves(valves) if valves is not None else None,
                     updated_at=int(time.time()),
                     created_at=int(time.time()),
                 )
@@ -179,10 +187,12 @@ class FunctionsTable:
                 )
                 await session.flush()
                 result = FunctionModel.model_validate(function)
-                await session.commit()
+                if commit:
+                    await session.commit()
                 return result
             except Exception:
-                await session.rollback()
+                if commit:
+                    await session.rollback()
                 raise
 
     async def sync_functions(self, user_id, functions, db=None, modules=None):
@@ -420,9 +430,9 @@ class FunctionsTable:
             return None
 
     async def update_function_by_id(
-        self, id, updated, db=None, user_id=None, version_id=None, module=None, merge_meta=False
+        self, id, updated, db=None, user_id=None, version_id=None, module=None, merge_meta=False, *, commit=True
     ):
-        async with get_async_db_context(db) as session:
+        async with get_async_db_context(db) if commit else nullcontext(db) as session:
             try:
                 function = await self._lock_function(session, id)
                 if not function:
@@ -438,10 +448,12 @@ class FunctionsTable:
                 )
                 await session.flush()
                 result = FunctionModel.model_validate(function)
-                await session.commit()
+                if commit:
+                    await session.commit()
                 return result
             except Exception:
-                await session.rollback()
+                if commit:
+                    await session.rollback()
                 raise
 
     async def deactivate_all_functions(self, db: AsyncSession | None = None) -> bool | None:

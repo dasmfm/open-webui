@@ -4,14 +4,17 @@ import asyncio
 import logging
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import types
 import uuid
 from importlib import util
-from typing import Any
+from pathlib import Path
+from typing import Any, Self
 
+from fastapi import HTTPException, Request
 from open_webui.env import (
     ENABLE_FUNCTIONS,
     ENABLE_PIP_INSTALL_FRONTMATTER_REQUIREMENTS,
@@ -19,11 +22,262 @@ from open_webui.env import (
     OFFLINE_MODE,
     PIP_OPTIONS,
     PIP_PACKAGE_INDEX_OPTIONS,
+    SAFE_MODE,
+    WEBUI_BOOTSTRAP_PIPES,
+    WEBUI_BOOTSTRAP_PIPES_FILE,
 )
-from open_webui.models.functions import FunctionModel, Functions
+from open_webui.internal.db import get_async_db
+from open_webui.models.functions import FunctionForm, FunctionMeta, FunctionModel, Functions
+from open_webui.models.models import ModelForm
 from open_webui.models.tools import Tools
+from open_webui.models.users import Users
+from open_webui.utils.bootstrap_models import (
+    BootstrapModel,
+    get_bootstrap_provider_ids,
+    prepare_bootstrap_models,
+    save_bootstrap_model,
+    validate_bootstrap_model_targets,
+)
+from open_webui.utils.json_codec import JSONCodec
+from open_webui.utils.valves import encrypt_valves, validate_valves
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    TypeAdapter,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
+from sqlalchemy.exc import IntegrityError, OperationalError, StatementError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 log = logging.getLogger(__name__)
+
+
+class BootstrapPipe(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    id: str
+    name: str = Field(min_length=1)
+    content: str | None = Field(default=None, min_length=1)
+    content_file: Path | None = None
+    description: str | None = None
+    valves: dict[str, JsonValue] | None = None
+    models: list[BootstrapModel] = Field(default_factory=list)
+
+    @field_validator('id')
+    @classmethod
+    def normalize_id(cls, value: str) -> str:
+        if not value.isidentifier():
+            raise ValueError('Invalid Function ID')
+        return value.lower()
+
+    @field_validator('valves')
+    @classmethod
+    def validate_json_values(cls, value: dict[str, JsonValue] | None) -> dict[str, JsonValue] | None:
+        JSONCodec.dumps(value, allow_nan=False)
+        return value
+
+    @model_validator(mode='after')
+    def validate_source(self) -> Self:
+        if (self.content is None) == (self.content_file is None):
+            raise ValueError('Provide exactly one of content or content_file')
+        return self
+
+
+async def read_bootstrap_pipes() -> tuple[list[BootstrapPipe], Path | None]:
+    manifest = WEBUI_BOOTSTRAP_PIPES.strip()
+    manifest_dir = None
+    if WEBUI_BOOTSTRAP_PIPES_FILE:
+        if manifest:
+            raise ValueError('Set only one of WEBUI_BOOTSTRAP_PIPES and WEBUI_BOOTSTRAP_PIPES_FILE')
+        manifest_path = Path(WEBUI_BOOTSTRAP_PIPES_FILE).absolute()
+        try:
+            manifest = await asyncio.to_thread(manifest_path.read_text, encoding='utf-8')
+        except (OSError, UnicodeError, ValueError):
+            raise ValueError('WEBUI_BOOTSTRAP_PIPES_FILE must point to a readable UTF-8 JSON file') from None
+        manifest_dir = manifest_path.parent
+    elif not manifest:
+        return [], None
+
+    try:
+        pipes = TypeAdapter(list[BootstrapPipe]).validate_json(manifest)
+    except ValidationError:
+        raise ValueError(
+            'Bootstrap Pipes must be a JSON array with valid IDs, names, and exactly one of content or content_file'
+        ) from None
+
+    if len({pipe.id for pipe in pipes}) != len(pipes):
+        raise ValueError('WEBUI_BOOTSTRAP_PIPES contains duplicate Function IDs')
+    if manifest_dir is None:
+        for pipe in pipes:
+            if pipe.content_file is not None and not pipe.content_file.is_absolute():
+                raise ValueError(f'Bootstrap Pipe {pipe.id!r}: content_file requires an absolute path with inline JSON')
+    return pipes, manifest_dir
+
+
+async def read_bootstrap_pipe_content(pipe: BootstrapPipe, manifest_dir: Path | None) -> str:
+    if pipe.content is not None:
+        return pipe.content
+    path = pipe.content_file
+    assert path is not None  # Validated by BootstrapPipe.
+    if manifest_dir is not None:
+        path = manifest_dir / path
+    try:
+        return await asyncio.to_thread(path.read_text, encoding='utf-8')
+    except (OSError, UnicodeError, ValueError):
+        raise ValueError(f'Bootstrap Pipe {pipe.id!r}: content_file must point to a readable UTF-8 file') from None
+
+
+async def reconcile_bootstrap_pipes(request: Request, *, prefer_database: bool) -> bool:
+    """Import startup Pipes and report whether a nonempty manifest was configured."""
+    if SAFE_MODE or not ENABLE_FUNCTIONS:
+        return False
+
+    pipes, manifest_dir = await read_bootstrap_pipes()
+    model_forms = [model.for_pipe(pipe.id) for pipe in pipes for model in pipe.models]
+    if len({model.id for model in model_forms}) != len(model_forms):
+        raise ValueError('WEBUI_BOOTSTRAP_PIPES contains duplicate model IDs')
+
+    if not pipes:
+        return False
+    provider_ids = await get_bootstrap_provider_ids(request) if model_forms else set()
+    await commit_bootstrap_pipes(request, pipes, manifest_dir, model_forms, provider_ids, prefer_database)
+    return True
+
+
+async def commit_bootstrap_pipes(
+    request: Request,
+    pipes: list[BootstrapPipe],
+    manifest_dir: Path | None,
+    model_forms: list[ModelForm],
+    provider_ids: set[str],
+    prefer_database: bool,
+) -> None:
+    for attempt in range(3):
+        try:
+            async with get_async_db() as db, db.begin():
+                await apply_bootstrap_pipes(
+                    request, db, pipes, manifest_dir, model_forms, provider_ids, prefer_database
+                )
+            return
+        except IntegrityError:
+            # Concurrent workers can both have read the same missing ID.
+            pass
+        except HTTPException as error:
+            if error.status_code != 409:
+                raise ValueError('Invalid bootstrap Pipe valves or model configuration') from None
+        except OperationalError as error:
+            if getattr(error.orig, 'sqlite_errorcode', 0) & 0xFF != sqlite3.SQLITE_BUSY:
+                raise RuntimeError('Could not save bootstrap Pipes and models') from None
+        except StatementError:
+            raise RuntimeError('Could not save bootstrap Pipes and models') from None
+        await asyncio.sleep(0.05 * (attempt + 1))
+    raise RuntimeError('Could not reconcile bootstrap Pipes and models after concurrent writes')
+
+
+async def apply_bootstrap_pipes(
+    request: Request,
+    db: AsyncSession,
+    pipes: list[BootstrapPipe],
+    manifest_dir: Path | None,
+    model_forms: list[ModelForm],
+    provider_ids: set[str],
+    prefer_database: bool,
+) -> None:
+    models, effective_models = await prepare_bootstrap_models(model_forms, db, prefer_database=prefer_database)
+    prepared = []
+    for pipe in pipes:
+        existing = await Functions.get_function_by_id(pipe.id, db=db)
+        try:
+            candidate = await prepare_bootstrap_pipe(
+                pipe, existing, db=db, manifest_dir=manifest_dir, prefer_database=prefer_database
+            )
+            if candidate:
+                prepared.append((pipe, existing, candidate))
+        except HTTPException:
+            raise ValueError(f'WEBUI_BOOTSTRAP_PIPES: invalid valves for Pipe {pipe.id!r}') from None
+    for pipe, existing, (updates, module) in prepared:
+        try:
+            await save_bootstrap_pipe(pipe, existing, updates, module, db)
+        except HTTPException:
+            raise ValueError(f'WEBUI_BOOTSTRAP_PIPES: invalid valves for Pipe {pipe.id!r}') from None
+    if effective_models:
+        await validate_bootstrap_model_targets(request, db, effective_models, provider_ids)
+    for model, existing, owner_id in models:
+        await save_bootstrap_model(model, existing, owner_id, db)
+
+
+async def prepare_bootstrap_pipe(
+    pipe: BootstrapPipe,
+    existing: FunctionModel | None,
+    *,
+    db: AsyncSession,
+    manifest_dir: Path | None,
+    prefer_database: bool,
+) -> tuple[dict, Any] | None:
+    if existing and existing.type != 'pipe':
+        raise ValueError(f'WEBUI_BOOTSTRAP_PIPES id {pipe.id!r} is already used by a non-Pipe Function')
+    if existing and prefer_database:
+        return None
+
+    content = replace_imports(await read_bootstrap_pipe_content(pipe, manifest_dir))
+    metadata = FunctionMeta(
+        description=pipe.description, manifest=extract_frontmatter(content), toggle=False
+    ).model_dump()
+    updates = {'name': pipe.name, 'content': content, 'meta': metadata, 'is_active': True}
+    if existing:
+        current_metadata = existing.meta.model_dump()
+        current = existing.model_dump(include={'name', 'content', 'is_active'})
+        current['meta'] = {key: current_metadata.get(key) for key in metadata}
+        updates = {key: value for key, value in updates.items() if current[key] != value}
+
+    current_valves = await Functions.get_function_valves_by_id(pipe.id, db=db) if existing else None
+    if pipe.valves is not None:
+        if not existing or JSONCodec.dumps(current_valves or {}, sort_keys=True) != JSONCodec.dumps(
+            pipe.valves, sort_keys=True
+        ):
+            updates['valves'] = pipe.valves
+    if not updates:
+        return None
+
+    module, kind, _, _ = await load_function_module_by_id(pipe.id, content=content)
+    if kind != 'pipe' or not callable(getattr(module, 'pipe', None)):
+        raise ValueError(f'WEBUI_BOOTSTRAP_PIPES: {pipe.id!r} must define a Pipe with a callable pipe method')
+
+    validate_valves(module, updates.get('valves', current_valves))
+    return updates, module
+
+
+async def save_bootstrap_pipe(
+    pipe: BootstrapPipe,
+    existing: FunctionModel | None,
+    updates: dict,
+    module: Any,
+    db: AsyncSession,
+) -> None:
+    if existing is None:
+        admin = await Users.get_super_admin_user(db=db)
+        form = FunctionForm(id=pipe.id, name=updates['name'], content=updates['content'], meta=updates['meta'])
+        await Functions.insert_new_function(
+            admin.id if admin else None,
+            'pipe',
+            form,
+            db=db,
+            module=module,
+            is_active=True,
+            valves=updates.get('valves'),
+            commit=False,
+        )
+        return
+
+    if 'valves' in updates:
+        updates = {**updates, 'valves': encrypt_valves(updates['valves'])}
+    await Functions.update_function_by_id(
+        pipe.id, updates, db=db, module=module, merge_meta='meta' in updates, commit=False
+    )
 
 
 def resolve_valves_schema_options(valves_class: type, schema: dict, user: Any = None) -> dict:
