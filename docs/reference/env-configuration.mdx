@@ -4,7 +4,7 @@ title: "Environment Variable Configuration"
 
 # Environment Variable Configuration
 
-This page covers settings added by this fork. For built-in options, see the
+For other settings, see the
 [Open WebUI environment variable reference](https://docs.openwebui.com/reference/env-configuration/).
 
 ## Pipe Functions
@@ -12,12 +12,10 @@ This page covers settings added by this fork. For built-in options, see the
 ### `WEBUI_BOOTSTRAP_PIPES`
 
 - **Type:** JSON array
-- **Default:** Empty (no inline manifest)
-- **Description:** Imports trusted Pipe Functions and optionally registers their
-  workspace models at startup. Each entry requires `id`, `name`, and exactly one
-  of `content` (Python source) or `content_file` (absolute Python file path).
-  Optional fields are `description`, `valves` (administrator settings), and
-  `models` (workspace model definitions).
+- **Default:** Unset
+- **Description:** Loads Pipes at startup. Each entry needs `id`, `name`, and
+  exactly one of `content` (Python source) or `content_file` (absolute path).
+  Optional fields: `description`, `valves`, and `models`.
 
 Set only one of `WEBUI_BOOTSTRAP_PIPES` and `WEBUI_BOOTSTRAP_PIPES_FILE`.
 See [Configure Pipe-backed models at startup](../features/extensibility/plugin/functions/bootstrap-pipes.mdx)
@@ -26,25 +24,22 @@ for the manifest example.
 ### `WEBUI_BOOTSTRAP_PIPES_FILE`
 
 - **Type:** String (file path)
-- **Default:** Empty (no manifest file)
+- **Default:** Unset
 - **Description:** Reads the same JSON array from a UTF-8 file. Relative
-  `content_file` paths are resolved against the manifest's directory. Use a
-  read-only mount for the manifest and Python sources.
+  `content_file` paths are resolved from the manifest's directory.
 
 ### Startup behavior
 
-- The import is skipped in `SAFE_MODE` or when `ENABLE_FUNCTIONS` or its master
-  switch `ENABLE_PLUGINS` is disabled.
-- [`ENABLE_PERSISTENT_CONFIG`](https://docs.openwebui.com/reference/env-configuration/#enable_persistent_config)
-  defaults to `true`: existing Pipe and model records keep their database
-  settings. With `false`, startup reconciles the listed records. ENV
-  reconciliation refuses model IDs owned by non-admin users.
-- Omitted `valves` preserve existing administrator values; an empty object clears
-  them. Omitted `access_grants` preserve existing grants; an empty array clears
-  them. Removing entries from the manifest does not delete stored records.
+- Import is skipped with `SAFE_MODE=true`, `ENABLE_FUNCTIONS=false`, or
+  `ENABLE_PLUGINS=false`.
+- By default, [`ENABLE_PERSISTENT_CONFIG=true`](https://docs.openwebui.com/reference/env-configuration/#enable_persistent_config)
+  imports missing Pipes and models without changing existing ones. Set it to
+  `false` to update existing records from the manifest. Startup rejects updates
+  to models owned by non-admin users.
+- Omit `valves` or `access_grants` to leave stored values alone. Use `valves: {}`
+  or `access_grants: []` to clear them. Removing an entry does not delete it from
+  the database.
 
-:::warning Secrets
-Keep credentials out of version control. Deliver sensitive values through your
-deployment's secret manager and enable `ENABLE_VALVE_ENCRYPTION` to encrypt
-stored Valves. Only import trusted Pipe code.
+:::note Valve encryption
+`ENABLE_VALVE_ENCRYPTION=true` encrypts Valves in the database, not in the manifest.
 :::
